@@ -75,16 +75,9 @@ import {
 } from "@/components/ui/alert-dialog";
 import PageHeader from "@/components/admin/PageHeader";
 import { notify } from "@/lib/toast";
+import { NOTES_EMBED, sortNotes, splitLeadNotes, type CallingNote, type NoteAuthor } from "@/lib/calling-notes";
 
 // Types
-interface CallingCommentEntry {
-  comment: string;
-  date: string;
-  addedBy?: string;
-  addedById?: string;
-  addedByRole?: "admin" | "staff";
-}
-
 interface CRMSheet {
   id: string;
   name: string;
@@ -102,8 +95,7 @@ interface CRMClient {
   lead_type: "hot" | "warm" | "cold";
   location_category: string | null;
   facing: string | null;
-  calling_comment: string | null;
-  calling_comment_history: CallingCommentEntry[];
+  calling_notes?: CallingNote[];
   expected_visit_date: string | null;
   expected_visit_time: string | null;
   deal_status: "open" | "locked" | "lost";
@@ -214,7 +206,7 @@ export default function CRMPage() {
   const [editingValue, setEditingValue] = useState<string>("");
   
   // Calling comment editing state
-  const [editingCommentIndex, setEditingCommentIndex] = useState<number | null>(null);
+  const [editingNoteId, setEditingNoteId] = useState<string | null>(null);
   const [editingCommentValue, setEditingCommentValue] = useState<string>("");
 
   // Task Assignment State
@@ -588,8 +580,9 @@ export default function CRMPage() {
       try {
         let query = supabase
           .from("crm_clients")
-          .select("*, crm_staff:added_by(name)")
-          .order("created_at", { ascending: false });
+          .select(`*, crm_staff:added_by(name), ${NOTES_EMBED}`)
+          .order("created_at", { ascending: false })
+          .order("created_at", { referencedTable: "calling_notes", ascending: false });
 
         // Filter by selected sheet
         if (selectedSheetId) {
@@ -635,6 +628,31 @@ export default function CRMPage() {
     }
   }, [user, selectedSheetId]);
 
+  // Apply a note change to the list and to any open modal
+  const updateNotes = (apply: (client: CRMClient) => CRMClient) => {
+    setClients((prev) => prev.map(apply));
+    setSelectedClient((prev) => prev && apply(prev));
+    setEditingClient((prev) => prev && apply(prev));
+  };
+  const saveNote = (note: CallingNote) =>
+    updateNotes((c) =>
+      c.id === note.client_id
+        ? { ...c, calling_notes: sortNotes([note, ...(c.calling_notes || []).filter((n) => n.id !== note.id)]) }
+        : c
+    );
+  const removeNote = (noteId: string) =>
+    updateNotes((c) =>
+      c.calling_notes?.some((n) => n.id === noteId)
+        ? { ...c, calling_notes: c.calling_notes.filter((n) => n.id !== noteId) }
+        : c
+    );
+
+  const noteAuthor: NoteAuthor = {
+    author_id: user?.id ?? null,
+    author_role: "admin",
+    author_name: `Admin - ${adminProfile?.name || adminProfile?.email || "Unknown"}`,
+  };
+
   // Real-time subscription for live updates
   useEffect(() => {
     if (!user) return;
@@ -666,7 +684,7 @@ export default function CRMPage() {
         (payload) => {
           const updatedClient = payload.new as CRMClient;
           setClients((prev) =>
-            prev.map((c) => (c.id === updatedClient.id ? updatedClient : c))
+            prev.map((c) => (c.id === updatedClient.id ? { ...c, ...updatedClient } : c))
           );
         }
       )
@@ -680,6 +698,14 @@ export default function CRMPage() {
         (payload) => {
           const deletedId = payload.old.id;
           setClients((prev) => prev.filter((c) => c.id !== deletedId));
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'crm_calling_notes' },
+        (payload) => {
+          if (payload.eventType === 'DELETE') removeNote(payload.old.id);
+          else saveNote(payload.new as CallingNote);
         }
       )
       .subscribe();
@@ -707,8 +733,9 @@ export default function CRMPage() {
       try {
         const { data, error } = await supabase
           .from("crm_clients")
-          .select("*, crm_staff:added_by(name)")
+          .select(`*, crm_staff:added_by(name), ${NOTES_EMBED}`)
           .eq("id", clientId!)
+          .order("created_at", { referencedTable: "calling_notes", ascending: false })
           .single();
         if (error) throw error;
         if (data) {
@@ -728,7 +755,7 @@ export default function CRMPage() {
       !filters.search ||
       client.client_name.toLowerCase().includes(filters.search.toLowerCase()) ||
       client.customer_number?.includes(filters.search) ||
-      client.calling_comment?.toLowerCase().includes(filters.search.toLowerCase());
+      client.calling_notes?.some((n) => n.comment.toLowerCase().includes(filters.search.toLowerCase()));
 
     const matchesStage = !filters.leadStage || client.lead_stage === filters.leadStage;
     const matchesType = !filters.leadType || client.lead_type === filters.leadType;
@@ -809,62 +836,25 @@ export default function CRMPage() {
       facing: "",
     });
     setEditingClient(null);
-    setEditingCommentIndex(null);
+    setEditingNoteId(null);
     setEditingCommentValue("");
   };
 
   // Handle edit individual calling comment
-  const handleEditComment = async (clientId: string, index: number, newComment: string) => {
-    const client = clients.find(c => c.id === clientId);
-    if (!client || !client.calling_comment_history) return;
-
+  const handleEditComment = async (noteId: string, newComment: string) => {
+    if (!newComment.trim()) return;
     try {
-      const updatedHistory = [...client.calling_comment_history];
-      updatedHistory[index] = {
-        ...updatedHistory[index],
-        comment: newComment,
-      };
-
-      const latestComment = updatedHistory.length > 0 ? updatedHistory[0].comment : null;
-
-      const { error } = await supabase
-        .from("crm_clients")
-        .update({
-          calling_comment: latestComment,
-          calling_comment_history: updatedHistory,
-        })
-        .eq("id", clientId);
+      const { data, error } = await supabase
+        .from("crm_calling_notes")
+        .update({ comment: newComment.trim() })
+        .eq("id", noteId)
+        .select()
+        .single();
 
       if (error) throw error;
 
-      // Update local state
-      setClients((prev) =>
-        prev.map((c) =>
-          c.id === clientId
-            ? { ...c, calling_comment: latestComment, calling_comment_history: updatedHistory }
-            : c
-        )
-      );
-
-      // Update selected client if viewing details
-      if (selectedClient?.id === clientId) {
-        setSelectedClient({
-          ...selectedClient,
-          calling_comment: latestComment,
-          calling_comment_history: updatedHistory,
-        });
-      }
-
-      // Update editing client if in edit modal
-      if (editingClient?.id === clientId) {
-        setEditingClient({
-          ...editingClient,
-          calling_comment: latestComment,
-          calling_comment_history: updatedHistory,
-        });
-      }
-
-      setEditingCommentIndex(null);
+      saveNote(data as CallingNote);
+      setEditingNoteId(null);
       setEditingCommentValue("");
     } catch (error) {
       if (process.env.NODE_ENV === "development") console.error("Error updating comment:", error);
@@ -873,52 +863,13 @@ export default function CRMPage() {
   };
 
   // Handle delete individual calling comment
-  const handleDeleteComment = async (clientId: string, index: number) => {
-    const client = clients.find(c => c.id === clientId);
-    if (!client || !client.calling_comment_history) return;
-
+  const handleDeleteComment = async (noteId: string) => {
     if (!confirm("Are you sure you want to delete this comment?")) return;
 
     try {
-      const updatedHistory = client.calling_comment_history.filter((_, i) => i !== index);
-      const latestComment = updatedHistory.length > 0 ? updatedHistory[0].comment : null;
-
-      const { error } = await supabase
-        .from("crm_clients")
-        .update({
-          calling_comment: latestComment,
-          calling_comment_history: updatedHistory,
-        })
-        .eq("id", clientId);
-
+      const { error } = await supabase.from("crm_calling_notes").delete().eq("id", noteId);
       if (error) throw error;
-
-      // Update local state
-      setClients((prev) =>
-        prev.map((c) =>
-          c.id === clientId
-            ? { ...c, calling_comment: latestComment, calling_comment_history: updatedHistory }
-            : c
-        )
-      );
-
-      // Update selected client if viewing details
-      if (selectedClient?.id === clientId) {
-        setSelectedClient({
-          ...selectedClient,
-          calling_comment: latestComment,
-          calling_comment_history: updatedHistory,
-        });
-      }
-
-      // Update editing client if in edit modal
-      if (editingClient?.id === clientId) {
-        setEditingClient({
-          ...editingClient,
-          calling_comment: latestComment,
-          calling_comment_history: updatedHistory,
-        });
-      }
+      removeNote(noteId);
     } catch (error) {
       if (process.env.NODE_ENV === "development") console.error("Error deleting comment:", error);
       notify("Failed to delete comment. Please try again.");
@@ -948,41 +899,16 @@ export default function CRMPage() {
         }
       }
 
-      // Prepare calling comment history update
-      let updatedHistory: CallingCommentEntry[] = [];
-      
-      if (editingClient) {
-        // Get existing history
-        updatedHistory = [...(editingClient.calling_comment_history || [])];
-      }
-      
-      // Add new comment to history if provided
-      if (formData.new_calling_comment.trim()) {
-        const newEntry: CallingCommentEntry = {
-          comment: formData.new_calling_comment.trim(),
-          date: new Date().toISOString(),
-          addedBy: `Admin - ${adminProfile?.name || adminProfile?.email || "Unknown"}`,
-          addedById: user?.id || undefined,
-          addedByRole: "admin",
-        };
-        // Prepend new comment to history (most recent first)
-        updatedHistory = [newEntry, ...updatedHistory];
-      }
-
-      // Get the latest comment for backward compatibility with calling_comment field
-      const latestComment = updatedHistory.length > 0 ? updatedHistory[0].comment : null;
-
       // Prepare update data (exclude new_calling_comment from spread)
-      // eslint-disable-next-line @typescript-eslint/no-unused-vars
       const { new_calling_comment, ...restFormData } = formData;
+      const newComment = new_calling_comment.trim();
+      let leadId = editingClient?.id;
 
       if (editingClient) {
         const { error } = await supabase
           .from("crm_clients")
           .update({
             ...restFormData,
-            calling_comment: latestComment,
-            calling_comment_history: updatedHistory,
             expected_visit_date: formData.expected_visit_date || null,
             facing: formData.facing || null,
             sheet_id: formData.sheet_id || null,
@@ -997,8 +923,6 @@ export default function CRMPage() {
               ? { 
                   ...c, 
                   ...restFormData, 
-                  calling_comment: latestComment,
-                  calling_comment_history: updatedHistory,
                   facing: formData.facing,
                   updated_at: new Date().toISOString() 
                 } 
@@ -1011,8 +935,6 @@ export default function CRMPage() {
           .insert([
             {
               ...restFormData,
-              calling_comment: latestComment,
-              calling_comment_history: updatedHistory,
               expected_visit_date: formData.expected_visit_date || null,
               facing: formData.facing || null,
               sheet_id: formData.sheet_id || (selectedSheetId ? selectedSheetId : null),
@@ -1023,6 +945,21 @@ export default function CRMPage() {
 
         if (error) throw error;
         setClients((prev) => [data, ...prev]);
+        leadId = data.id;
+      }
+
+      if (newComment) {
+        const { data: note, error: noteError } = await supabase
+          .from("crm_calling_notes")
+          .insert({ client_id: leadId, comment: newComment, ...noteAuthor })
+          .select()
+          .single();
+        if (noteError) {
+          if (process.env.NODE_ENV === "development") console.error("Error saving calling comment:", noteError);
+          notify("Lead was saved, but the calling comment was not. Please add it again.");
+        } else {
+          saveNote(note as CallingNote);
+        }
       }
 
       setShowAddModal(false);
@@ -1578,12 +1515,18 @@ export default function CRMPage() {
         return;
       }
 
-      const { data, error } = await supabase.from("crm_clients").insert(uniqueClientsToImport).select();
+      const { leads, notes } = splitLeadNotes(uniqueClientsToImport, noteAuthor);
+      const { data, error } = await supabase.from("crm_clients").insert(leads).select();
 
       if (error) {
         if (process.env.NODE_ENV === "development") console.error("Supabase import error:", error);
         throw error;
       }
+
+      const { error: notesError } = notes.length
+        ? await supabase.from("crm_calling_notes").insert(notes)
+        : { error: null };
+      if (notesError && process.env.NODE_ENV === "development") console.error("Error importing calling comments:", notesError);
 
       // Switch to the imported sheet
       setSelectedSheetId(targetSheetId);
@@ -1595,7 +1538,7 @@ export default function CRMPage() {
       setCustomColumns([]);
       setNewCustomColumn("");
       if (fileInputRef.current) fileInputRef.current.value = "";
-      notify(`Successfully imported ${data?.length || 0} clients to "${importToExistingSheet ? sheets.find(s => s.id === importToExistingSheet)?.name : importSheetName}"! ${duplicateCount > 0 ? `(${duplicateCount} duplicates skipped)` : ""}`);
+      notify(`Successfully imported ${data?.length || 0} clients to "${importToExistingSheet ? sheets.find(s => s.id === importToExistingSheet)?.name : importSheetName}"! ${duplicateCount > 0 ? `(${duplicateCount} duplicates skipped)` : ""}${notesError ? " Calling comments could not be saved." : ""}`);
     } catch (error) {
       if (process.env.NODE_ENV === "development") console.error("Error importing clients:", error instanceof Error ? error.message : String(error));
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -1644,7 +1587,7 @@ export default function CRMPage() {
         `"${LEAD_STAGE_OPTIONS.find((o) => o.value === c.lead_stage)?.label || c.lead_stage}"`,
         `"${LEAD_TYPE_OPTIONS.find((o) => o.value === c.lead_type)?.label || c.lead_type}"`,
         `"${c.location_category || ""}"`,
-        `"${(c.calling_comment || "").replace(/"/g, '""')}"`,
+        `"${(c.calling_notes?.[0]?.comment || "").replace(/"/g, '""')}"`,
         `"${c.expected_visit_date || ""}"`,
         `"${DEAL_STATUS_OPTIONS.find((o) => o.value === c.deal_status)?.label || c.deal_status}"`,
         `"${(c.admin_notes || "").replace(/"/g, '""')}"`,
@@ -2621,7 +2564,7 @@ export default function CRMPage() {
                 </div>
                 
                 {/* Calling Comment History (shown when editing) */}
-                {editingClient && editingClient.calling_comment_history && editingClient.calling_comment_history.length > 0 && (
+                {editingClient && editingClient.calling_notes && editingClient.calling_notes.length > 0 && (
                   <div className="form-group full-width">
                     <label className="flex items-center gap-2">
                       <MessageSquare className="w-4 h-4" />
@@ -2629,24 +2572,24 @@ export default function CRMPage() {
                     </label>
                     <div className="bg-gray-50 rounded-lg p-4 max-h-60 overflow-y-auto border border-gray-200">
                       <div className="space-y-3">
-                        {editingClient.calling_comment_history.map((entry, index) => (
-                          <div key={index} className="relative pl-3 border-l-2 border-indigo-200 group">
+                        {editingClient.calling_notes.map((entry) => (
+                          <div key={entry.id} className="relative pl-3 border-l-2 border-indigo-200 group">
                             <div className="absolute -left-1 top-1 w-2 h-2 rounded-full bg-indigo-400"></div>
                             <div className="flex items-center justify-between mb-1">
                               <div className="text-xs text-indigo-600 font-medium">
-                                {new Date(entry.date).toLocaleString("en-IN", {
+                                {new Date(entry.created_at).toLocaleString("en-IN", {
                                   dateStyle: 'medium',
                                   timeStyle: 'short'
                                 })}
-                                {entry.addedBy && entry.addedBy !== 'migrated' && (
-                                  <span className="ml-2 text-gray-500">by {entry.addedBy}</span>
+                                {entry.author_name && (
+                                  <span className="ml-2 text-gray-500">by {entry.author_name}</span>
                                 )}
                               </div>
                               <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
                                 <button
                                   type="button"
                                   onClick={() => {
-                                    setEditingCommentIndex(index);
+                                    setEditingNoteId(entry.id);
                                     setEditingCommentValue(entry.comment);
                                   }}
                                   className="p-1 text-gray-500 hover:text-indigo-600 hover:bg-indigo-50 rounded"
@@ -2656,7 +2599,7 @@ export default function CRMPage() {
                                 </button>
                                 <button
                                   type="button"
-                                  onClick={() => handleDeleteComment(editingClient.id, index)}
+                                  onClick={() => handleDeleteComment(entry.id)}
                                   className="p-1 text-gray-500 hover:text-red-600 hover:bg-red-50 rounded"
                                   title="Delete comment"
                                 >
@@ -2664,7 +2607,7 @@ export default function CRMPage() {
                                 </button>
                               </div>
                             </div>
-                            {editingCommentIndex === index ? (
+                            {editingNoteId === entry.id ? (
                               <div className="space-y-2">
                                 <textarea
                                   value={editingCommentValue}
@@ -2675,7 +2618,7 @@ export default function CRMPage() {
                                 <div className="flex gap-2">
                                   <button
                                     type="button"
-                                    onClick={() => handleEditComment(editingClient.id, index, editingCommentValue)}
+                                    onClick={() => handleEditComment(entry.id, editingCommentValue)}
                                     className="px-2 py-1 bg-indigo-600 text-white text-xs rounded hover:bg-indigo-700"
                                   >
                                     Save
@@ -2683,7 +2626,7 @@ export default function CRMPage() {
                                   <button
                                     type="button"
                                     onClick={() => {
-                                      setEditingCommentIndex(null);
+                                      setEditingNoteId(null);
                                       setEditingCommentValue("");
                                     }}
                                     className="px-2 py-1 bg-gray-200 text-gray-700 text-xs rounded hover:bg-gray-300"
@@ -3415,26 +3358,26 @@ export default function CRMPage() {
                               <MessageSquare className="w-4 h-4 text-indigo-500" />
                               Calling History
                             </label>
-                            {selectedClient.calling_comment_history && selectedClient.calling_comment_history.length > 0 ? (
+                            {selectedClient.calling_notes && selectedClient.calling_notes.length > 0 ? (
                               <div className="space-y-4">
-                                {selectedClient.calling_comment_history.map((entry, index) => (
-                                  <div key={index} className="relative pl-4 border-l-2 border-indigo-200 group/comment">
+                                {selectedClient.calling_notes.map((entry) => (
+                                  <div key={entry.id} className="relative pl-4 border-l-2 border-indigo-200 group/comment">
                                     <div className="absolute -left-1.5 top-1 w-2.5 h-2.5 rounded-full bg-indigo-400"></div>
                                     <div className="flex items-center justify-between mb-1">
                                       <div className="text-xs text-indigo-600 font-medium">
-                                        {new Date(entry.date).toLocaleString("en-IN", {
+                                        {new Date(entry.created_at).toLocaleString("en-IN", {
                                           dateStyle: 'medium',
                                           timeStyle: 'short'
                                         })}
-                                        {entry.addedBy && entry.addedBy !== 'migrated' && (
-                                          <span className="ml-2 text-gray-500">by {entry.addedBy}</span>
+                                        {entry.author_name && (
+                                          <span className="ml-2 text-gray-500">by {entry.author_name}</span>
                                         )}
                                       </div>
                                       <div className="flex items-center gap-1 opacity-0 group-hover/comment:opacity-100 transition-opacity">
                                         <button
                                           type="button"
                                           onClick={() => {
-                                            setEditingCommentIndex(index);
+                                            setEditingNoteId(entry.id);
                                             setEditingCommentValue(entry.comment);
                                           }}
                                           className="p-1 text-gray-500 hover:text-indigo-600 hover:bg-indigo-100 rounded"
@@ -3444,7 +3387,7 @@ export default function CRMPage() {
                                         </button>
                                         <button
                                           type="button"
-                                          onClick={() => handleDeleteComment(selectedClient.id, index)}
+                                          onClick={() => handleDeleteComment(entry.id)}
                                           className="p-1 text-gray-500 hover:text-red-600 hover:bg-red-100 rounded"
                                           title="Delete comment"
                                         >
@@ -3452,7 +3395,7 @@ export default function CRMPage() {
                                         </button>
                                       </div>
                                     </div>
-                                    {editingCommentIndex === index ? (
+                                    {editingNoteId === entry.id ? (
                                       <div className="space-y-2">
                                         <textarea
                                           value={editingCommentValue}
@@ -3463,7 +3406,7 @@ export default function CRMPage() {
                                         <div className="flex gap-2">
                                           <button
                                             type="button"
-                                            onClick={() => handleEditComment(selectedClient.id, index, editingCommentValue)}
+                                            onClick={() => handleEditComment(entry.id, editingCommentValue)}
                                             className="px-3 py-1 bg-indigo-600 text-white text-sm rounded-lg hover:bg-indigo-700"
                                           >
                                             Save
@@ -3471,7 +3414,7 @@ export default function CRMPage() {
                                           <button
                                             type="button"
                                             onClick={() => {
-                                              setEditingCommentIndex(null);
+                                              setEditingNoteId(null);
                                               setEditingCommentValue("");
                                             }}
                                             className="px-3 py-1 bg-gray-200 text-gray-700 text-sm rounded-lg hover:bg-gray-300"

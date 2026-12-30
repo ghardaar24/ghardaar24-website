@@ -21,7 +21,6 @@ import {
   Users,
   Phone,
   MapPin,
-  MessageSquare,
   Save,
   ArrowUp,
   ArrowDown,
@@ -57,12 +56,6 @@ import {
 import PageHeader from "@/components/admin/PageHeader";
 import { notify } from "@/lib/toast";
 
-interface CallingCommentEntry {
-  comment: string;
-  date: string;
-  addedBy?: string;
-}
-
 interface CRMClient {
   id: string;
   client_name: string;
@@ -70,8 +63,6 @@ interface CRMClient {
   lead_stage: string;
   lead_type: string;
   location_category: string | null;
-  calling_comment: string | null;
-  calling_comment_history: CallingCommentEntry[];
   expected_visit_date: string | null;
   expected_visit_time: string | null;
   deal_status: string;
@@ -1434,29 +1425,6 @@ export default function AdminTasksPage() {
                         </div>
                       </div>
                     </div>
-
-                    {/* Calling History */}
-                    {clientDetails.calling_comment_history && clientDetails.calling_comment_history.length > 0 && (
-                      <div style={{ marginBottom: "1.5rem" }}>
-                        <div style={{ display: "flex", alignItems: "center", gap: "0.5rem", fontSize: "0.75rem", fontWeight: 700, color: "var(--color-indigo-700)", textTransform: "uppercase", letterSpacing: "0.05em", marginBottom: "0.75rem" }}>
-                          <MessageSquare className="w-4 h-4" />
-                          Calling History
-                        </div>
-                        <div style={{ borderLeft: "2px solid var(--color-indigo-200)", paddingLeft: "1rem", display: "flex", flexDirection: "column", gap: "0.75rem" }}>
-                          {clientDetails.calling_comment_history.map((entry, index) => (
-                            <div key={index}>
-                              <div style={{ fontSize: "0.75rem", color: "var(--color-indigo-500)", fontWeight: 500, marginBottom: "0.25rem" }}>
-                                {new Date(entry.date).toLocaleString("en-IN", { dateStyle: "medium", timeStyle: "short" })}
-                                {entry.addedBy && entry.addedBy !== "migrated" && (
-                                  <span style={{ color: "var(--color-gray-400)", marginLeft: "0.5rem" }}>by {entry.addedBy}</span>
-                                )}
-                              </div>
-                              <p style={{ margin: 0, fontSize: "0.875rem", color: "var(--color-gray-700)", lineHeight: 1.5, whiteSpace: "pre-wrap" }}>{entry.comment}</p>
-                            </div>
-                          ))}
-                        </div>
-                      </div>
-                    )}
 
                     {/* Admin Notes */}
                     {clientDetails.admin_notes && (

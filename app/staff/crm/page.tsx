@@ -70,16 +70,9 @@ import {
 import { Pagination, PaginationContent, PaginationItem } from "@/components/ui/pagination";
 import PageHeader from "@/components/admin/PageHeader";
 import { notify } from "@/lib/toast";
+import { NOTES_EMBED, sortNotes, splitLeadNotes, type CallingNote, type NoteAuthor } from "@/lib/calling-notes";
 
 // Types
-interface CallingCommentEntry {
-  comment: string;
-  date: string;
-  addedBy?: string;
-  addedById?: string;
-  addedByRole?: "admin" | "staff";
-}
-
 interface CRMClient {
   id: string;
   client_name: string;
@@ -88,8 +81,7 @@ interface CRMClient {
   lead_type: "hot" | "warm" | "cold";
   location_category: string | null;
   facing: string | null;
-  calling_comment: string | null;
-  calling_comment_history: CallingCommentEntry[];
+  calling_notes?: CallingNote[];
   expected_visit_date: string | null;
   expected_visit_time: string | null;
   deal_status: "open" | "locked" | "lost";
@@ -104,10 +96,6 @@ interface CRMSheet {
   name: string;
   description: string | null;
   created_by_staff: string | null;
-}
-
-interface CRMClientHistoryRow {
-  calling_comment_history: CallingCommentEntry[] | null;
 }
 
 type FilterState = {
@@ -231,7 +219,30 @@ export default function StaffCRMPage() {
 
   // Visit History State
   const [visitHistory, setVisitHistory] = useState<SiteVisit[]>([]);
-  const [callingHistory, setCallingHistory] = useState<CallingCommentEntry[]>([]);
+  const [callingHistory, setCallingHistory] = useState<CallingNote[]>([]);
+
+  const noteAuthor: NoteAuthor = {
+    author_id: staffProfile?.id ?? null,
+    author_role: "staff",
+    author_name: `Staff - ${staffProfile?.name || "Unknown"}`,
+  };
+
+  // Inserts leads, then their notes. A failed note insert keeps the leads and tells the user.
+  const insertLeads = async (rows: Record<string, string | null>[]) => {
+    const { leads, notes } = splitLeadNotes(rows, noteAuthor);
+    const { data, error } = await supabaseStaff.from("crm_clients").insert(leads).select();
+    if (error) throw error;
+    let savedNotes: CallingNote[] = [];
+    if (notes.length) {
+      const { data: noteData, error: noteError } = await supabaseStaff.from("crm_calling_notes").insert(notes).select();
+      if (noteError) {
+        if (process.env.NODE_ENV === "development") console.error("Error saving calling notes:", noteError);
+        notify("Leads were saved, but their calling comments were not. Please add them again.");
+      }
+      savedNotes = noteData || [];
+    }
+    return (data || []).map((c) => ({ ...c, calling_notes: savedNotes.filter((n) => n.client_id === c.id) })) as CRMClient[];
+  };
 
   const handleAddSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -251,12 +262,8 @@ export default function StaffCRMPage() {
         expected_visit_time: addFormData.expected_visit_time || null,
         facing: addFormData.facing || null,
         calling_comment: addFormData.calling_comment || null,
-        calling_comment_history: addFormData.calling_comment
-          ? [{ comment: addFormData.calling_comment, date: new Date().toISOString(), addedBy: `Staff - ${staffProfile?.name || "Unknown"}`, addedById: staffProfile?.id, addedByRole: "staff" as const }]
-          : [],
       };
-      const { data, error } = await supabaseStaff.from("crm_clients").insert([payload]).select().single();
-      if (error) throw error;
+      const [data] = await insertLeads([payload]);
 
       setClients((prev) => [data, ...prev]);
       setShowAddModal(false);
@@ -440,12 +447,8 @@ export default function StaffCRMPage() {
   };
 
   const importInsertClients = async (rows: Record<string, string | null>[]) => {
-    const { data, error } = await supabaseStaff
-      .from("crm_clients")
-      .insert(rows.map((r) => ({ ...r, added_by: staffProfile?.id })))
-      .select();
-    if (error) throw error;
-    return data?.length || 0;
+    const inserted = await insertLeads(rows.map((r) => ({ ...r, added_by: staffProfile?.id ?? null })));
+    return inserted.length;
   };
 
   // New sheet creation state
@@ -502,7 +505,7 @@ export default function StaffCRMPage() {
       try {
         let query = supabaseStaff
           .from("crm_clients")
-          .select("*")
+          .select(`*, ${NOTES_EMBED}`)
           .order("created_at", { ascending: false });
 
         query = query.eq("sheet_id", selectedSheetId);
@@ -574,7 +577,7 @@ export default function StaffCRMPage() {
         (payload) => {
           const updatedClient = payload.new as CRMClient;
           setClients((prev) =>
-            prev.map((c) => (c.id === updatedClient.id ? updatedClient : c))
+            prev.map((c) => (c.id === updatedClient.id ? { ...c, ...updatedClient } : c))
           );
         }
       )
@@ -640,7 +643,9 @@ export default function StaffCRMPage() {
       !filters.search ||
       client.client_name.toLowerCase().includes(filters.search.toLowerCase()) ||
       client.customer_number?.includes(filters.search) ||
-      client.calling_comment?.toLowerCase().includes(filters.search.toLowerCase());
+      client.calling_notes?.some((n) =>
+        n.comment.toLowerCase().includes(filters.search.toLowerCase())
+      );
 
     const matchesStage = !filters.leadStage || client.lead_stage === filters.leadStage;
     const matchesType = !filters.leadType || client.lead_type === filters.leadType;
@@ -681,7 +686,7 @@ export default function StaffCRMPage() {
     setOpenClientId(showDetailsModal && selectedClient ? selectedClient.id : null);
   }, [showDetailsModal, selectedClient, openClientId, setOpenClientId]);
   useEffect(() => {
-    if (restoredClient.current || !openClientId || clients.length === 0) return;
+    if (restoredClient.current || !openClientId || !staffProfile || clients.length === 0) return;
     restoredClient.current = true;
     const c = clients.find((x) => x.id === openClientId);
     if (c) {
@@ -690,7 +695,7 @@ export default function StaffCRMPage() {
       fetchVisitHistory(c);
       fetchCallingHistory(c);
     }
-  }, [clients, openClientId]);
+  }, [clients, openClientId, staffProfile]);
   usePersistedScroll("crm-staff-scroll", !isLoading);
 
   // Get unique locations for filter
@@ -744,7 +749,7 @@ export default function StaffCRMPage() {
   };
 
   const fetchVisitHistory = async (client: CRMClient) => {
-    if (!client.customer_number && !client.client_name) {
+    if (!staffProfile || (!client.customer_number && !client.client_name)) {
       setVisitHistory([]);
       return;
     }
@@ -756,6 +761,7 @@ export default function StaffCRMPage() {
           crm_staff(name),
           admins(name)
         `)
+        .or(`staff_id.eq.${staffProfile.id},admin_id.not.is.null`)
         .order('visit_date', { ascending: false });
 
       const filterParts: string[] = [];
@@ -777,42 +783,26 @@ export default function StaffCRMPage() {
     }
   };
 
+  // Notes from every lead with the same phone or name. RLS returns only own and admin notes.
   const fetchCallingHistory = async (client: CRMClient) => {
-    if (!client.customer_number && !client.client_name) {
-      setCallingHistory(client.calling_comment_history || []);
-      return;
-    }
+    setCallingHistory(sortNotes(client.calling_notes || []));
+    if (!client.customer_number && !client.client_name) return;
 
     try {
-      let query = supabaseStaff
-        .from("crm_clients")
-        .select("calling_comment_history")
-        .order("updated_at", { ascending: false });
-
       const filterParts: string[] = [];
       if (client.customer_number) filterParts.push(`customer_number.eq.${client.customer_number}`);
       if (client.client_name) filterParts.push(`client_name.eq.${client.client_name}`);
-      if (filterParts.length > 0) {
-        query = query.or(filterParts.join(","));
-      }
 
-      const { data, error } = await query;
+      const { data, error } = await supabaseStaff
+        .from("crm_clients")
+        .select(NOTES_EMBED)
+        .or(filterParts.join(","));
       if (error) throw error;
 
-      const merged = (data || [])
-        .flatMap((row: CRMClientHistoryRow) => row.calling_comment_history || [])
-        .filter((entry: CallingCommentEntry) => Boolean(entry?.comment && entry?.date));
-
-      const deduped = merged.filter((entry, index, arr) => {
-        const key = `${entry.comment}|${entry.date}|${entry.addedById || ""}|${entry.addedBy || ""}`;
-        return arr.findIndex((e) => `${e.comment}|${e.date}|${e.addedById || ""}|${e.addedBy || ""}` === key) === index;
-      });
-
-      deduped.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
-      setCallingHistory(deduped);
+      const rows = (data || []) as unknown as { calling_notes: CallingNote[] }[];
+      setCallingHistory(sortNotes(rows.flatMap((row) => row.calling_notes)));
     } catch (e) {
       if (process.env.NODE_ENV === "development") console.error("Error fetching calling history:", e);
-      setCallingHistory(client.calling_comment_history || []);
     }
   };
 
@@ -1046,31 +1036,14 @@ export default function StaffCRMPage() {
     
     setAddingComment(true);
     try {
-      // Get existing history
-      const existingHistory = selectedClient.calling_comment_history || [];
-      
-      // Create new entry
-      const newEntry: CallingCommentEntry = {
-        comment: newCallingComment.trim(),
-        date: new Date().toISOString(),
-        addedBy: `Staff - ${staffProfile?.name || "Unknown"}`,
-        addedById: staffProfile?.id,
-        addedByRole: "staff",
-      };
-      
-      // Prepend new entry to history
-      const updatedHistory = [newEntry, ...existingHistory];
-      const latestComment = updatedHistory[0].comment;
-      
-      const { error } = await supabaseStaff
-        .from("crm_clients")
-        .update({
-          calling_comment: latestComment,
-          calling_comment_history: updatedHistory,
-        })
-        .eq("id", selectedClient.id);
+      const { data, error } = await supabaseStaff
+        .from("crm_calling_notes")
+        .insert({ client_id: selectedClient.id, comment: newCallingComment.trim(), ...noteAuthor })
+        .select()
+        .single();
 
       if (error) throw error;
+      const note = data as CallingNote;
 
       // Log the activity
       await logActivity(
@@ -1084,19 +1057,10 @@ export default function StaffCRMPage() {
       // Update local state
       setClients((prev) =>
         prev.map((c) =>
-          c.id === selectedClient.id 
-            ? { ...c, calling_comment: latestComment, calling_comment_history: updatedHistory } 
-            : c
+          c.id === note.client_id ? { ...c, calling_notes: [note, ...(c.calling_notes || [])] } : c
         )
       );
-      
-      // Update selected client
-      setSelectedClient({
-        ...selectedClient,
-        calling_comment: latestComment,
-        calling_comment_history: updatedHistory,
-      });
-      setCallingHistory((prev) => [newEntry, ...prev]);
+      setCallingHistory((prev) => [note, ...prev]);
       
       // Clear form
       setNewCallingComment("");
@@ -2194,16 +2158,16 @@ export default function StaffCRMPage() {
                     </label>
                     {callingHistory.length > 0 ? (
                       <div className="space-y-3">
-                        {callingHistory.map((entry, index) => (
-                          <div key={index} className="relative pl-3 border-l-2 border-indigo-200">
+                        {callingHistory.map((entry) => (
+                          <div key={entry.id} className="relative pl-3 border-l-2 border-indigo-200">
                             <div className="absolute -left-1 top-1 w-2 h-2 rounded-full bg-indigo-400"></div>
                             <div className="text-xs text-indigo-600 font-medium mb-1">
-                              {new Date(entry.date).toLocaleString("en-IN", {
+                              {new Date(entry.created_at).toLocaleString("en-IN", {
                                 dateStyle: 'medium',
                                 timeStyle: 'short'
                               })}
-                              {entry.addedBy && entry.addedBy !== 'migrated' && (
-                                <span className="ml-2 text-gray-500">by {entry.addedBy}</span>
+                              {entry.author_name && (
+                                <span className="ml-2 text-gray-500">by {entry.author_name}</span>
                               )}
                             </div>
                             <p className="text-gray-700 whitespace-pre-wrap text-sm">

@@ -216,6 +216,7 @@ export default function StaffSiteVisitsPage() {
           .from("site_visits")
           .select("property_title, location, visit_date, crm_staff(name)")
           .eq("client_mobile", cleaned)
+          .or(`staff_id.eq.${staffProfile!.id},admin_id.not.is.null`)
           .order("visit_date", { ascending: false }),
         supabaseStaff
           .from("crm_clients")

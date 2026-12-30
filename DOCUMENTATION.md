@@ -219,14 +219,26 @@ Stores client information for the CRM system.
 | `budget`            | TEXT        | Client's budget                     |
 | `location`          | TEXT        | Preferred location                  |
 | `facing`            | TEXT        | Property facing preference          |
-| `calling_comment`   | TEXT        | Notes from calls                    |
-| `calling_comment_history` | JSONB | History of call notes with timestamps and author details (`addedBy`, `addedById`, `addedByRole`) |
 | `expected_visit`    | DATE        | Expected visit date                 |
 | `assigned_to`       | UUID        | Staff member assigned               |
 | `added_by`          | UUID        | User/Staff who added the lead       |
 | `sheet_id`          | UUID        | Reference to CRM sheet              |
 | `created_at`        | TIMESTAMPTZ | Creation timestamp                  |
 | `updated_at`        | TIMESTAMPTZ | Last update timestamp               |
+
+### CRM Calling Notes (crm_calling_notes)
+
+One row per call note. RLS: admins manage all notes; staff read only their own and admins' notes, and add only their own.
+
+| Column        | Type        | Description                                   |
+| ------------- | ----------- | --------------------------------------------- |
+| `id`          | UUID        | Primary key                                   |
+| `client_id`   | UUID        | Reference to `crm_clients` (cascade delete)   |
+| `comment`     | TEXT        | Note text                                     |
+| `author_id`   | UUID        | Auth user who wrote it                        |
+| `author_role` | TEXT        | admin, staff, or NULL if unknown (admin-only) |
+| `author_name` | TEXT        | Display name                                  |
+| `created_at`  | TIMESTAMPTZ | When it was written                           |
 
 ### Locations Table
 
